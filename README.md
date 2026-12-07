@@ -1,33 +1,29 @@
-<div align="center">
-
 # bini-native
 
 **Automatic Tauri native wiring for Bini.js.**
-Import one Vite plugin and stop hand-editing `src-tauri/` for common plugins.
+Add one Vite plugin and stop hand-editing `src-tauri/` for common plugins.
 
 [![npm version](https://img.shields.io/npm/v/bini-native.svg?color=cb3837&logo=npm)](https://www.npmjs.com/package/bini-native)
 [![npm downloads](https://img.shields.io/npm/dm/bini-native.svg?color=cb3837&logo=npm)](https://www.npmjs.com/package/bini-native)
 [![license](https://img.shields.io/npm/l/bini-native.svg?color=blue)](./LICENSE)
 [![vite](https://img.shields.io/badge/vite-%5E8.0.0-646CFF?logo=vite)](https://vitejs.dev)
 [![tauri](https://img.shields.io/badge/tauri-v2-FFC131?logo=tauri)](https://v2.tauri.app)
-[![types](https://img.shields.io/badge/types-included-3178C6?logo=typescript)](#)
-
-</div>
+[![types](https://img.shields.io/badge/types-included-3178C6?logo=typescript)](https://www.npmjs.com/package/bini-native)
 
 ---
 
 ## What it does
 
-`bini-native` scans your frontend source, works out which native capabilities your app uses, and wires up the Tauri side during `tauri dev`:
+`bini-native` scans your frontend source, works out which native capabilities your app uses, and wires up the Tauri side when Vite runs from Tauri (`tauri dev` and `tauri build`):
 
 - installs the matching `@tauri-apps/plugin-*` npm packages,
-- adds the Rust plugin crates and registers them (via `cargo tauri add` for cross-platform plugins, and a managed block in `lib.rs` for desktop-only and mobile-only plugins),
-- scaffolds `desktop.json` / `mobile.json` capability files for platform-specific plugins,
-- injects runtime polyfills into your entry file, so standard web APIs (`navigator.clipboard.writeText`, `new Notification(...)`, `navigator.geolocation`, and so on) are routed to the native plugin when the app runs inside Tauri.
+- adds the Rust plugin crates (with `cargo tauri add` for cross-platform plugins, and `cargo add` with a platform target for desktop-only and mobile-only plugins),
+- scaffolds capability files (`default.json`, `desktop.json`, `mobile.json`) when they do not exist,
+- provides a `virtual:bini-native` module with runtime polyfills, so standard web APIs (`navigator.clipboard.writeText`, `new Notification(...)`, `navigator.geolocation`, and so on) are routed to the native plugin when the app runs inside Tauri,
+- imports that module into your entry file for you, without editing the file on disk,
+- makes `/api` requests work in a Tauri build (see [API routes](#api-routes)).
 
-In a normal browser the polyfill block does nothing, because it only runs when `__TAURI_INTERNALS__` exists on `window`.
-
-It does **not** edit `AndroidManifest.xml` or `Info.plist`, and it does not enable a `getUserMedia` camera or microphone setup. See [What it does not do](#what-it-does-not-do).
+It does not edit `AndroidManifest.xml` or `Info.plist`, and it does not register desktop-only or mobile-only plugins in your Rust code. See [What it does not do](#what-it-does-not-do).
 
 ## Installation
 
@@ -50,26 +46,40 @@ export default defineConfig({
 });
 ```
 
-`biniNative()` takes no options. Source analysis is done through [`bini-router`](https://www.npmjs.com/package/bini-router) (`getSourceFacts`, `scanSourceFacts`, `isClientSourceFile`). `bini-router` `>= 2` and `vite` `^8.0.0` are **peer dependencies**, not bundled with `bini-native`. Bini.js projects already include both. npm 7+ installs missing peer dependencies automatically; pnpm and Yarn warn when one is missing.
+You do not need `import 'virtual:bini-native'` in your entry file. The plugin adds it (see [Polyfills](#polyfills)).
+
+`bini-router` (`^3.0.0`) and `vite` (`^8.0.0`) are peer dependencies, not bundled with `bini-native`. Source analysis is done through `bini-router` (`getSourceFacts`, `scanSourceFacts`, `isClientSourceFile`). Bini.js projects already include both.
 
 Then run `tauri dev` as usual.
 
+### Options
+
+```ts
+biniNative({
+  // Origin of a deployed API. Used by Tauri production builds only.
+  apiUrl: 'https://my-app.vercel.app',
+});
+```
+
+`apiUrl` is optional. See [API routes](#api-routes).
+
 ## How it works
 
-The plugin is registered with `apply: 'serve'` and `enforce: 'pre'`, so its Vite hooks never run in `vite build`.
+The plugin runs with `enforce: 'pre'`. Most of its work happens only when Tauri started the Vite command, which Tauri signals with the `TAURI_ENV_PLATFORM` environment variable (set for `beforeDevCommand` and `beforeBuildCommand`). In a plain web `vite dev` or `vite build`, the virtual module is empty and nothing is installed, scanned, or written.
 
 | Stage | When | What happens |
 | --- | --- | --- |
-| Pre-install | When the plugin module loads, if `process.argv` does not contain `build` and `src-tauri/` exists | Scans your source, then synchronously installs any detected npm packages that are missing. Nothing else is touched at this point. |
-| Full wiring | Vite `buildStart` (once) | Reuses the scan, checks for the Tauri CLI, wires Rust plugins, scaffolds capability files, installs any still-missing npm packages, and rewrites the polyfill block in your entry file. |
-| File changes | Vite `handleHotUpdate` for client source files | A debounced (400 ms), read-only re-scan of the changed files. If a feature is newly detected, it logs a notice to restart `tauri dev`. Nothing is written. |
-| `tauri build` | Production build | The module-level pre-install is skipped by the `build` argument check, and no Vite hook runs. Nothing is detected, installed, or written. |
+| Pre-install | Vite `config` hook, `tauri dev` only, when `src-tauri/` exists | Scans your source, then synchronously installs any detected npm packages that are missing, so Vite can resolve them on first load. |
+| Full wiring | Vite `buildStart` (once), `tauri dev` and `tauri build` | Reuses the scan, checks for the Tauri CLI, wires Rust plugins, scaffolds capability files, and installs any still-missing npm packages. |
+| Virtual module | Vite `load` of `virtual:bini-native` | Generates the polyfill module from the detected features. |
+| Entry import | Vite `transform` of your entry file | Adds `import 'virtual:bini-native'` to the module in memory. |
+| File changes | Vite `hotUpdate` (dev server) | A debounced (400 ms) re-scan of the changed client files. A newly detected feature is wired live. |
 
-Because the wiring is written to ordinary files (`src-tauri/Cargo.toml`, `src-tauri/src/lib.rs`, capability files, `package.json`, your entry file), a later `tauri build` simply compiles what is already on disk.
+Wiring writes ordinary files (`src-tauri/Cargo.toml`, capability files, `package.json`), so you can commit the result. Because `beforeBuildCommand` runs before Tauri compiles the Rust side, `tauri build` also picks up anything wired during that run.
 
-**Practical implication:** run `tauri dev` at least once, and again after adding a new native API, before your first `tauri build`. On a fresh checkout where `tauri dev` has never run, `tauri build` will not wire anything for you.
+### Live wiring in dev
 
-If you add a new native API mid-session, `bini-native` prints a one-line notice to restart `tauri dev`. It deliberately does not rewrite `src-tauri/` while cargo might be running. It only reports newly detected features, not removed ones.
+When you add a new native API while `tauri dev` is running, `bini-native` logs the newly detected features, installs and wires them, rebuilds `virtual:bini-native`, and sends a full reload to the app. This only happens inside Tauri. Removed features are not detected.
 
 ### Detection
 
@@ -77,7 +87,7 @@ A feature is wired only if your source uses it. There is no always-on tier. Dete
 
 - **Imports:** any import of `@tauri-apps/plugin-<name>` (or a subpath of it) detects that plugin, even with no matching web API call.
 - **Global names:** call, reference, and `new` checks match the bare name and the `window.`, `globalThis.`, and `self.` prefixed forms.
-- **Generic names:** a few plugins are detected from common function names (for example `exists`, `remove`, `stat`, `type`, `version`, `exit`). Same-named functions in your own code may therefore trigger a plugin you do not need. Remove the plugin from `src-tauri/` if that happens.
+- **Dependencies:** `dialog` also wires `fs`, because its file-picker polyfill reads and writes through it.
 
 ## Supported plugins
 
@@ -86,22 +96,18 @@ Every plugin below is also detected by a direct `@tauri-apps/plugin-<name>` impo
 | Plugin | Also detected by | Platform | Polyfill |
 | --- | --- | --- | --- |
 | `opener` | `openUrl(...)`, `window.open(...)`, `<a target="_blank">` | All | Yes |
-| `dialog` | `showOpenFilePicker(...)`, `showSaveFilePicker(...)` | All | Yes |
-| `fs` | `readTextFile`, `writeTextFile`, `readFile`, `writeFile`, `mkdir`, `remove`, `exists`, `readDir`, `stat`, `copyFile`, `rename` calls | All | No |
+| `dialog` | `showOpenFilePicker(...)`, `showSaveFilePicker(...)` (also wires `fs`) | All | Yes |
 | `clipboard-manager` | `navigator.clipboard.writeText` / `readText` | All | Yes |
 | `notification` | `new Notification(...)`, `Notification.requestPermission` | All | Yes |
-| `os` | `platform`, `version`, `arch`, `type`, `family`, `hostname`, `locale`, `eol` calls | All | No |
 | `geolocation` | `navigator.geolocation` | All | Yes |
 | `http` | `fetch('http(s)://…')` with a literal URL | All | Yes |
 | `store` | `biniStore` | All | Yes |
 | `shell` | `Command.create`, `Command.sidecar` calls | All | No |
-| `process` | `exit`, `relaunch` calls | All | No |
 | `sql` | `Database.load` | All | No |
-| `log`, `upload`, `websocket`, `deep-link` | import only | All | No |
+| `fs`, `os`, `process`, `log`, `upload`, `websocket`, `deep-link` | import only | All | No |
 | `global-shortcut` | `registerGlobalShortcut` | Desktop | Yes |
 | `autostart` | `setAutoStart`, `isAutoStartEnabled` | Desktop | Yes |
-| `cli` | `getMatches` | Desktop | No |
-| `updater`, `window-state`, `positioner` | import only | Desktop | No |
+| `updater`, `window-state`, `positioner`, `cli` | import only | Desktop | No |
 | `haptics` | `navigator.vibrate` | Mobile | Yes |
 | `biometric`, `barcode-scanner`, `nfc` | import only | Mobile | No |
 
@@ -121,49 +127,49 @@ These are detected, logged as a warning with a hint, and not wired, because no f
 
 ## How Rust wiring is done
 
-1. **All-platform plugins** are added one at a time with `cargo tauri add <name>` run inside `src-tauri/`, which handles the crate, registration, and default permissions.
-2. **Desktop-only and mobile-only plugins** are added with `cargo add tauri-plugin-<name>@2 --manifest-path … --target <cfg>`:
+1. **All-platform plugins** are added one at a time with `cargo tauri add <name>` run inside `src-tauri/`, which handles the crate, registration, and default permissions. If a plugin needs a Cargo feature (`sql` gets `sqlite`), it is added afterwards with `cargo add`.
+2. **Desktop-only and mobile-only plugins** are added to `Cargo.toml` with `cargo add tauri-plugin-<name>@2 --manifest-path … --target <cfg>`:
    - desktop: `cfg(not(any(target_os = "android", target_os = "ios")))`
    - mobile: `cfg(any(target_os = "android", target_os = "ios"))`
-3. **Registration for those plugins** is written into `src/lib.rs` (or `src/main.rs` if there is no `lib.rs`) inside your `.setup(|app| { … })` closure, wrapped in `#[cfg(desktop)]` or `#[cfg(mobile)]`:
+3. **Registration of those plugins is not written for you.** `bini-native` does not edit `lib.rs` or `main.rs`. Register them yourself in your Tauri builder, for example:
 
    ```rust
-   /* @bini-native:desktop-plugins */
    #[cfg(desktop)]
-   {
-       app.handle().plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))?;
-   }
-   /* @bini-native:end-desktop-plugins */
+   app.handle().plugin(tauri_plugin_autostart::init(
+       tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+       None,
+   ))?;
    ```
 
-   If there is no `.setup(...)`, one is inserted before `.run(tauri::generate_context!())`. The marked block is removed and regenerated on every run, so do not hand-edit inside the markers. Plugins you register yourself elsewhere in the file are not inspected, so avoid registering the same plugin twice.
+   See each plugin's Tauri documentation for its exact setup.
 
-Individual `tauri add` and `cargo add` calls time out after 120 s and 60 s respectively. A failure is logged as a warning and does not stop the dev server.
+A `tauri add` call times out after 120 s and a `cargo add` call after 60 s. A failure is logged as a warning and does not stop the dev server. A plugin that is already added is treated as success.
 
 ### Tauri CLI preflight
 
-If any Rust plugin is needed, `bini-native` first checks `cargo tauri --version`. If the Tauri CLI is missing, it runs `cargo install tauri-cli --version ^2 --locked` (10 minute timeout). If that fails, Rust wiring is skipped, a warning is printed, and polyfills are still injected.
+If any Rust plugin is needed, `bini-native` first checks `cargo tauri --version`. If the Tauri CLI is missing, it runs `cargo install tauri-cli --version ^2 --locked` (10 minute timeout). If that fails, Rust wiring is skipped, a warning is printed, and polyfills still apply at runtime.
 
 ## Capabilities
 
-`bini-native` never creates or edits `capabilities/default.json`. For all-platform plugins, permissions come from `cargo tauri add`.
-
-For platform-specific plugins it scaffolds:
+For each file below, `bini-native` creates it only when it does not exist. Once a file exists it is yours and is never updated, so add permissions for plugins you use later by hand. Review and tighten scopes before production.
 
 | File | Created when | Contents |
 | --- | --- | --- |
-| `capabilities/desktop.json` | Desktop-only plugins were detected and the file does not exist | `core:default` plus the plugins' permissions, for macOS, Windows, and Linux |
-| `capabilities/mobile.json` | Mobile-only plugins were detected and the file does not exist | `core:default` plus the plugins' permissions, for Android and iOS |
+| `capabilities/default.json` | Missing | `core:default` plus the permissions of the detected all-platform plugins, for macOS, Windows, Linux, Android, and iOS |
+| `capabilities/desktop.json` | Desktop-only plugins were detected and the file is missing | `core:default` plus the plugins' permissions, for macOS, Windows, and Linux |
+| `capabilities/mobile.json` | Mobile-only plugins were detected and the file is missing | `core:default` plus the plugins' permissions, for Android and iOS |
 
-The `windows` list is copied from `default.json` (falling back to `["main"]`). Once a file exists it is yours: it is never updated, so add permissions for plugins you detect later by hand. Review and tighten scopes before production.
+The `windows` list of `desktop.json` and `mobile.json` is copied from `default.json` (falling back to `["main"]`).
+
+The `http` plugin's scaffolded permission allows every `http(s)` URL. Narrow it to your own domains before release.
 
 ## Polyfills
 
-The entry file is the first existing file among `src/main.tsx`, `main.jsx`, `main.ts`, `main.js`, `index.tsx`, `index.jsx`, `index.ts`, and `index.js`.
+Polyfills live in the `virtual:bini-native` module and only run when `__TAURI_INTERNALS__` is on `window`, so in a normal browser nothing happens. Outside Tauri the module is empty.
 
-On every dev start, `bini-native` removes its previous block (marker `/* @bini-native:polyfills:v2 */`) and writes a new one after your last single-line `import …;` statement (or at the top of the file if there is none). If no polyfilled feature is detected any more, the block is removed. Do not hand-edit it. With a `tsconfig.json` present, the block includes type annotations and a `declare global { interface Window { … } }` augmentation.
+The plugin adds `import 'virtual:bini-native'` to the first matching entry file, `src/main.tsx`, `main.jsx`, `main.ts`, or `main.js`. This happens while Vite transforms the file. The file on disk is not changed. A manual import of `virtual:bini-native` still works and is not duplicated. When the project has a `tsconfig.json`, the generated module is TypeScript and includes a `declare global { interface Window { … } }` augmentation. The module is generated from the plugins your source uses.
 
-The block dynamically imports the plugin packages and only runs when `__TAURI_INTERNALS__` is on `window`.
+The polyfills are installed asynchronously, after the plugin packages are imported. A call made in the very first moments of app start can run before they are ready.
 
 | Plugin | Polyfill behaviour |
 | --- | --- |
@@ -178,10 +184,27 @@ The block dynamically imports the plugin packages and only runs when `__TAURI_IN
 | `autostart` | Adds `window.setAutoStart(enabled)` and `window.isAutoStartEnabled()` |
 | `store` | Adds `window.biniStore` with `get`, `set`, `delete`, and `clear`, backed by `bini-store.json` with auto-save |
 
-Known limitations:
+Known limitation: `watchPosition` returns a local id immediately and the real watch is created asynchronously, so `clearWatch` stops it only after it has started.
 
-- The dialog polyfill's `getFile()` and `createWritable()` dynamically import `@tauri-apps/plugin-fs`. `bini-native` does not add the filesystem plugin for you, so use or import `fs` somewhere in your source (which wires it) before relying on file reads and writes.
-- `watchPosition` returns `-1` synchronously. The real watch id is assigned asynchronously, so `clearWatch` on the returned value will not stop the watch.
+## API routes
+
+In `tauri dev`, the window loads the Vite dev server, so `/api` is served from `src/app/api` exactly as on the web.
+
+In a Tauri production build there is no server. `bini-native` wraps `fetch` so relative `/api` and `/api/...` requests on the app's own origin still work:
+
+| Setup | What happens to `/api` requests |
+| --- | --- |
+| `apiUrl` option, or `BINI_API_URL` / `VITE_API_URL` is set | The request is sent to `<that origin>/api/...` through the Tauri HTTP plugin (no CORS). The `http` plugin is wired for you. |
+| Nothing is set and `src/app/api` exists | The compiled bundle `dist/api/index.mjs` is loaded in the app and its `fetch(request, env, ctx)` handles the request. No server is involved. |
+
+`BINI_API_URL` and `VITE_API_URL` are also read from `.env` files. The option takes priority.
+
+Limits of running the compiled bundle inside the app:
+
+- The bundle runs in the webview, not in Node. It must use web-standard APIs only. Node modules, database drivers, and `process.env` secrets do not work.
+- Everything in the bundle ships with the app and can be extracted. Do not put secrets in an API that runs this way. Use a deployed API and `BINI_API_URL` for that.
+- The bundle receives `import.meta.env` as `env`, so only `VITE_*` values reach it.
+- The rewrite assumes the path `/api` and the bundle at `/api/index.mjs` at the root of the app. A Vite `base` other than `/` is not handled.
 
 ## Package installs
 
@@ -189,7 +212,6 @@ Known limitations:
 - **Package manager** is picked from the lock file: `bun.lockb`, `bun.lock`, `pnpm-lock.yaml`, `yarn.lock`, then `package-lock.json`, searched in the project directory and up to four parent workspace directories. With no lock file, `bun`, `pnpm`, `yarn`, and `npm` are probed with `--version` in that order, defaulting to `npm`.
 - **Command:** `<pm> add <packages>` (regular dependencies, not dev dependencies), with a 120 s timeout. A failure prints the exact command to run by hand.
 - **Names are allowlisted** (`^(@scope/)?name`, alphanumerics, `.`, `_`, `-`). Anything else is skipped with a warning.
-- A fresh install prints a restart notice instead of hot-loading the new dependency.
 
 ## Manual steps
 
@@ -197,8 +219,9 @@ Known limitations:
 
 | Plugin | What you need to do |
 | --- | --- |
-| `http` | Define the allowed URL scopes in your capability file |
-| `sql` | Enable a driver feature (`sqlite`, `mysql`, or `postgres`) for `tauri-plugin-sql` in `Cargo.toml`; none is enabled for you |
+| `global-shortcut`, `autostart`, `updater`, `window-state`, `positioner`, `cli`, `haptics`, `biometric`, `barcode-scanner`, `nfc` | Register the plugin in your Rust code (see [How Rust wiring is done](#how-rust-wiring-is-done)) |
+| `http` | Narrow the allowed URL scope in your capability file |
+| `sql` | `sqlite` is enabled for you. Change the driver feature in `Cargo.toml` if you need `mysql` or `postgres` |
 | `updater` | Configure `plugins.updater` (public key and endpoints) and `bundle.createUpdaterArtifacts` in `tauri.conf.json` |
 | `cli` | Define arguments under `plugins.cli` in `tauri.conf.json` |
 | `deep-link` | Register schemes and hosts under `plugins.deep-link` in `tauri.conf.json` |
@@ -208,71 +231,79 @@ Known limitations:
 ## What it does not do
 
 - It does not write `AndroidManifest.xml` entries or `Info.plist` usage descriptions.
+- It does not register desktop-only or mobile-only plugins in Rust.
 - It does not detect `getUserMedia`, and it does not configure camera or microphone permissions.
-- It does not wire the filesystem plugin as a dependency of the dialog plugin.
 - It does not modify existing capability files.
-- It does not run during `tauri build`.
+- It does not run anything when Vite is not started by Tauri.
+
+## Console output
+
+Messages use one line each, in the same style as Vite: a dim time, then a cyan `[bini-native]` tag. Warnings are yellow and errors are red. They follow Vite's `logLevel`: `info` lines show only at `info`, warnings are hidden at `error` and `silent`, and `silent` hides everything.
+
+```text
+3:41:12 PM [bini-native] Detected: Clipboard, Opener
+```
 
 ## Platform notes
 
 - **Notifications on Windows dev builds:** unpackaged `tauri dev` builds have no Start Menu shortcut or AUMID, so Windows silently denies the permission. Run `tauri build` and install the result to test notifications properly.
 - **Geolocation on Windows and Linux desktop:** Tauri's official geolocation plugin only supports Android, iOS, and macOS. It is still wired if your source uses it, but the permission request will fail on Windows and Linux.
-- **Desktop-only and mobile-only plugins** are placed behind `#[cfg(...)]` and a target-conditional Cargo dependency, so Android and iOS builds compile without the desktop-only crates (and the reverse).
+- **Desktop-only and mobile-only plugins** get a target-conditional Cargo dependency, so Android and iOS builds compile without the desktop-only crates (and the reverse).
 
 ## Requirements
 
-- A Tauri v2 project with `src-tauri/` for Rust wiring and package installs. Without `src-tauri/`, those steps are skipped, but polyfills for detected features are still injected into the entry file. Those polyfills import `@tauri-apps/plugin-*` packages that would not be auto-installed in that case.
-- An entry file in `src/` (see [Polyfills](#polyfills)).
-- `vite` `^8.0.0` (peer dependency).
-- `bini-router` `>= 2` (peer dependency).
+- A Tauri v2 project with `src-tauri/` for Rust wiring and package installs. Without `src-tauri/`, those steps are skipped, but the polyfill module still works for detected features. The `@tauri-apps/plugin-*` packages it imports are not auto-installed in that case.
+- An entry file at `src/main.tsx`, `main.jsx`, `main.ts`, or `main.js`.
+- Node.js 20.19 or newer.
+- `vite` `^8.0.0` and `bini-router` `^3.0.0` (peer dependencies).
 - `cargo` on your `PATH`.
-- `tauri dev` run at least once before `tauri build` on a fresh checkout.
 
-The package is `"type": "module"` and ships ESM (`dist/index.js`) and CommonJS (`dist/index.cjs`) builds with bundled TypeScript types (`dist/index.d.ts`).
+The package is ESM only (`dist/index.js`) with bundled TypeScript types (`dist/index.d.ts`). It exports `biniNative`, the `BiniNativeOptions` type, and `sync(projectPath?)`, which runs the same wiring once from your own script.
 
 ## CI / production builds
 
-Because wiring is dev-only and persistent, a pipeline that only runs `tauri build` builds whatever is committed. Two options:
-
-- **Commit the wiring.** Run `tauri dev` locally, review the changes, and commit `package.json` and your lock file, `src-tauri/Cargo.toml` and `Cargo.lock`, `src-tauri/src/lib.rs`, the capability files, and the polyfill block in your entry file.
-- **Run a short-lived `tauri dev` in CI first**, then stop it once wiring finishes and run `tauri build`. Slower, but keeps generated files out of version control.
+Wiring runs from the plugin's `buildStart` when Tauri runs your `beforeBuildCommand`, so a pipeline that runs `tauri build` wires anything missing on the way. For reproducible builds, commit the result: run `tauri dev` locally, review the changes, and commit `package.json` and your lock file, `src-tauri/Cargo.toml` and `Cargo.lock`, and the capability files. The pipeline then needs `cargo` and, if the Tauri CLI is missing, time for the one-off `cargo install`.
 
 ## Security
 
-`bini-native` runs during `tauri dev` and spawns package-manager and cargo processes, so:
+`bini-native` runs while Tauri starts Vite and spawns package-manager and cargo processes, so:
 
 - **No shell string interpolation.** Every subprocess goes through [`cross-spawn`](https://www.npmjs.com/package/cross-spawn) with an argument array and never `shell: true`, so no shell re-parses a joined string.
 - **Package manager from your lock file,** with `PATH` probing only as a fallback.
 - **Nothing already installed is reinstalled.**
 - **Package names are allowlisted** before reaching the package manager.
-- **Path guards.** Writes to `src-tauri/src/lib.rs` / `main.rs` and to your entry file go through a check that refuses paths outside their root. `Cargo.toml` is edited by `cargo`, and capability files are only created inside `src-tauri/capabilities/`.
+- **Path guard.** Capability files are created only inside `src-tauri/capabilities/`, and a path outside `src-tauri/` is refused. `Cargo.toml` is edited by `cargo`.
 - **Child processes are cleaned up.** Active async installs are killed on exit, `SIGINT`, and `SIGTERM`.
 - **It can install tooling.** If the Tauri CLI is missing, it runs `cargo install tauri-cli`, as described in [Tauri CLI preflight](#tauri-cli-preflight).
-- **Nothing runs in production builds.** Build never executes the plugin's subprocess, install, or file-writing code.
-
-- **Small dependency footprint.** The only runtime dependency is `cross-spawn` (pure JavaScript, MIT). `vite` and `bini-router` are peer dependencies. Source parsing happens inside `bini-router`, so `bini-native` has no parser or native bindings of its own. Build tooling (`tsup`, `typescript`, type packages) is in `devDependencies` and is not installed for consumers.
+- **Small dependency footprint.** The only runtime dependency is `cross-spawn` (pure JavaScript, MIT). `vite` and `bini-router` are peer dependencies. Source parsing happens inside `bini-router`, so `bini-native` has no parser or native bindings of its own.
 
 If you run supply-chain scanning in CI, scan the packed tarball (`npm pack --dry-run` lists what ships: `dist`, the README, and the license) rather than the whole repository.
 
 ## FAQ
 
-**Does this touch my code every time I save?**
-No. Saving a file only triggers a debounced, read-only detection pass that may log a restart notice. Files are written at dev startup: the polyfill block in your entry file, plus the `src-tauri/` wiring.
+### Does this change my files every time I save?
 
-**Does `tauri build` re-check or re-wire anything?**
-No. See [How it works](#how-it-works) and [CI / production builds](#ci--production-builds).
+No. Saving a file only triggers a debounced re-scan. If it finds a new native feature, it wires that feature (packages, Rust crate, capability file) and reloads the app. Your own source files are never edited.
 
-**Will it reinstall packages every time I run `tauri dev`?**
+### Do I need to import `virtual:bini-native`?
+
+No. The plugin adds the import to your entry file while Vite processes it, and the file on disk is unchanged. A manual import still works.
+
+### Will it reinstall packages every time I run `tauri dev`?
+
 No. Packages already present in `node_modules` are skipped. See [Package installs](#package-installs).
 
-**What if I've already hand-edited `lib.rs`?**
-`bini-native` only manages the block between its own `@bini-native:*-plugins` markers (desktop-only and mobile-only plugins). All-platform plugins are added by `cargo tauri add`. It does not look for equivalent registrations you wrote yourself, so remove duplicates by hand if a plugin ends up registered twice.
+### Do I have to call the web API directly for a plugin to be detected?
 
-**Does "detected" mean I have to call the web API directly?**
 No. A direct import from the plugin's npm package counts too. For example, `import { readFile } from '@tauri-apps/plugin-fs'` wires the filesystem plugin.
 
-**Can I use this without Bini.js?**
-It is a Vite plugin, but it relies on `bini-router` (a peer dependency, `>= 2`) for source analysis, so that package must be installed even in a non-Bini.js project. Beyond that it expects a conventional Vite + Tauri layout.
+### Why does my desktop plugin not work even though it was added?
+
+Desktop-only and mobile-only plugins are added to `Cargo.toml` only. Register them in your Rust code. See [How Rust wiring is done](#how-rust-wiring-is-done).
+
+### Can I use this without Bini.js?
+
+It is a Vite plugin, but it relies on `bini-router` (a peer dependency) for source analysis, so that package must be installed even in a non-Bini.js project. Beyond that it expects a conventional Vite + Tauri layout.
 
 ## Contributing
 

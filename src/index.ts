@@ -1,5 +1,6 @@
 // src/index.ts
-import type { Plugin } from 'vite';
+import type { Plugin, LogLevel, ViteDevServer } from 'vite';
+import { transformWithOxc, normalizePath, loadEnv } from 'vite';
 import { readFile, writeFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import crossSpawn from 'cross-spawn';
@@ -15,15 +16,32 @@ import {
 // ─── Logging ───────────────────────────────────────────────────────────────
 
 const colors = {
-  reset: "\x1b[0m", bold: "\x1b[1m", cyan: "\x1b[36m",
-  green: "\x1b[32m", yellow: "\x1b[33m", red: "\x1b[31m",
+  reset: "\x1b[0m", dim: "\x1b[2m", green: "\x1b[32m", yellow: "\x1b[33m", red: "\x1b[31m",
 } as const;
 
+// Same look as Vite's own lines (dim time, cyan bold tag), with only the [bini-native] tag.
+// Vite's logger is not used because it would add its own [vite] tag in front.
+const TAG = '\x1b[36m\x1b[1m[bini-native]\x1b[22m\x1b[39m';
+
+let logLevel: LogLevel = 'info';
+
+function emit(level: 'info' | 'warn' | 'error', message: string): void {
+  // Respect Vite's --logLevel: info shows only at "info", warn at "info" and "warn", error unless "silent".
+  if (level === 'info' && logLevel !== 'info') return;
+  if (level === 'warn' && (logLevel === 'error' || logLevel === 'silent')) return;
+  if (level === 'error' && logLevel === 'silent') return;
+
+  const time = `${colors.dim}${new Date().toLocaleTimeString()}${colors.reset}`;
+  const color = level === 'warn' ? colors.yellow : level === 'error' ? colors.red : '';
+  const write = level === 'info' ? console.log : level === 'warn' ? console.warn : console.error;
+  write(`${time} ${TAG} ${color}${message}${color ? colors.reset : ''}`);
+}
+
 const log = {
-  info: (m: string) => console.log(`${colors.cyan}${colors.bold}[bini-native]${colors.reset} ${m}`),
-  success: (m: string) => console.log(`${colors.green}${colors.bold}[bini-native]${colors.reset} ${m}`),
-  warn: (m: string) => console.warn(`${colors.yellow}${colors.bold}[bini-native]${colors.reset} ${m}`),
-  error: (m: string) => console.error(`${colors.red}${colors.bold}[bini-native]${colors.reset} ${m}`),
+  info: (m: string) => emit('info', m),
+  success: (m: string) => emit('info', `${colors.green}✓${colors.reset} ${m}`),
+  warn: (m: string) => emit('warn', m),
+  error: (m: string) => emit('error', m),
 };
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -181,6 +199,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
   }),
 
   tauriPlugin('dialog', 'Dialog', {
+    dependsOn: ['fs'],
     detect: (f) =>
       importsPackage(f, '@tauri-apps/plugin-dialog') ||
       hasCall(f, 'showOpenFilePicker', 'showSaveFilePicker'),
@@ -203,7 +222,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
             if (!result) return [];
             const paths = Array.isArray(result) ? result : [result];
             return paths.map((p${t(': string')}) => ({
-              kind: 'file', name: p.split('/').pop() || p,
+              kind: 'file', name: p.split(/[/\\]/).pop() || p,
               getFile: async () => {
                 const { readFile: biniFsReadFile } = await import('@tauri-apps/plugin-fs');
                 const bytes = await biniFsReadFile(p);
@@ -219,7 +238,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
             const result = await biniDialogSave({ title: options?.suggestedName ?? 'Save File' });
             if (!result) return null;
             return {
-              kind: 'file', name: result.split('/').pop() || result,
+              kind: 'file', name: result.split(/[/\\]/).pop() || result,
               createWritable: async () => ({
                 write: async (chunk${t(': string | Uint8Array')}) => {
                   const { writeFile: biniFsWriteFile } = await import('@tauri-apps/plugin-fs');
@@ -237,8 +256,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
 
   tauriPlugin('fs', 'File System', {
     detect: (f) =>
-      importsPackage(f, '@tauri-apps/plugin-fs') ||
-      hasCall(f, 'readTextFile', 'writeTextFile', 'readFile', 'writeFile', 'mkdir', 'remove', 'exists', 'readDir', 'stat', 'copyFile', 'rename'),
+      importsPackage(f, '@tauri-apps/plugin-fs'),
   }),
 
   tauriPlugin('clipboard-manager', 'Clipboard', {
@@ -303,9 +321,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
   }),
 
   tauriPlugin('os', 'OS Info', {
-    detect: (f) =>
-      importsPackage(f, '@tauri-apps/plugin-os') ||
-      hasCall(f, 'platform', 'version', 'arch', 'type', 'family', 'hostname', 'locale', 'eol'),
+    detect: (f) => importsPackage(f, '@tauri-apps/plugin-os'),
   }),
 
   tauriPlugin('geolocation', 'Geolocation', {
@@ -348,17 +364,24 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
             success(await biniGeoGetCurrentPosition());
           } catch (err${t(': any')}) { console.warn('[bini-native] getCurrentPosition failed:', err); if (error) error(err); }
         };
+        const biniWatchMap = new Map();
+        let biniNextWatchId = 1;
         (navigator.geolocation${t(' as any')}).watchPosition = (success${t(': any')}, error${t(': any')}, options${t('?: any')}) => {
-          let watchId = -1;
+          const localId = biniNextWatchId++;
           (async () => {
             try {
               if (!(await biniEnsureLocationPermission())) { if (error) error({ code: 1, message: 'Permission denied' }); return; }
-              watchId = await biniGeoWatchPosition(options ?? {}, (position${t(': any')}) => { if (position) success(position); });
+              const pluginId = await biniGeoWatchPosition(options ?? {}, (position${t(': any')}) => { if (position) success(position); });
+              biniWatchMap.set(localId, pluginId);
             } catch (err${t(': any')}) { console.warn('[bini-native] watchPosition failed:', err); if (error) error(err); }
           })();
-          return watchId;
+          return localId;
         };
-        (navigator.geolocation${t(' as any')}).clearWatch = (watchId${t(': any')}) => { biniGeoClearWatch(watchId).catch((err${t(': any')}) => console.warn('[bini-native] clearWatch failed:', err)); };
+        (navigator.geolocation${t(' as any')}).clearWatch = (watchId${t(': any')}) => {
+          const pluginId = biniWatchMap.get(watchId);
+          biniWatchMap.delete(watchId);
+          if (pluginId != null) biniGeoClearWatch(pluginId).catch((err${t(': any')}) => console.warn('[bini-native] clearWatch failed:', err));
+        };
       }
     }`,
   }),
@@ -501,9 +524,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
   }),
   tauriPlugin('cli', 'CLI Arguments', {
     platform: 'desktop',
-    detect: (f) =>
-      importsPackage(f, '@tauri-apps/plugin-cli') ||
-      hasRef(f, 'getMatches'),
+    detect: (f) => importsPackage(f, '@tauri-apps/plugin-cli'),
     note: 'cli: define arguments under "plugins.cli" in tauri.conf.json.',
   }),
 
@@ -530,9 +551,7 @@ const PLUGIN_FEATURES: FeatureDefinition[] = [
       hasCall(f, 'Command.create', 'Command.sidecar'),
   }),
   tauriPlugin('process', 'Process', {
-    detect: (f) =>
-      importsPackage(f, '@tauri-apps/plugin-process') ||
-      hasCall(f, 'exit', 'relaunch'),
+    detect: (f) => importsPackage(f, '@tauri-apps/plugin-process'),
   }),
   tauriPlugin('log', 'Logging', {
     initExpr: 'tauri_plugin_log::Builder::new().build()',
@@ -664,8 +683,9 @@ function registerInstallCleanup(): void {
   installCleanupRegistered = true;
   const killActive = () => { for (const c of activeInstalls) { try { c.kill(); } catch {} } };
   process.once('exit', killActive);
-  process.once('SIGINT', () => { killActive(); process.exit(130); });
-  process.once('SIGTERM', () => { killActive(); process.exit(143); });
+  // Stop the installs, then re-raise so Vite's own shutdown handlers still run.
+  process.once('SIGINT', () => { killActive(); process.kill(process.pid, 'SIGINT'); });
+  process.once('SIGTERM', () => { killActive(); process.kill(process.pid, 'SIGTERM'); });
 }
 
 async function installPackages(cwd: string, packages: string[]): Promise<void> {
@@ -681,7 +701,7 @@ async function installPackages(cwd: string, packages: string[]): Promise<void> {
     child.on('error', done);
     child.on('exit', (code) => {
       if (code !== 0) log.warn(`Could not auto-install ${toInstall.join(', ')}. Run manually: ${pm} add ${toInstall.join(' ')}`);
-      else log.success(`Installed: ${toInstall.join(', ')}. Restart 'tauri dev' to pick it up.`);
+      else log.success(`Installed: ${toInstall.join(', ')}`);
       done();
     });
   });
@@ -705,7 +725,14 @@ function installPackagesSync(cwd: string, packages: string[]): void {
 // ─── Feature index ─────────────────────────────────────────────────────────
 
 const fileIndex = new Map<string, Set<string>>();
+/** Features switched on by plugin options, not by source scanning (the API rewrite needs the HTTP plugin). */
+const forcedFeatureIds = new Set<string>();
+/** Absolute origin that relative /api requests are sent to in a Tauri production build. null = no rewrite. */
+let apiRewriteUrl: string | null = null;
+/** Tauri production build of a project with API routes and no remote API URL: /api runs the compiled bundle in the app. */
+let apiLocal = false;
 let scanned = false;
+let scannedRoot: string | null = null;
 
 function indexFacts(file: string, facts: SourceFacts): void {
   const ids = new Set<string>();
@@ -716,7 +743,7 @@ function indexFacts(file: string, facts: SourceFacts): void {
 }
 
 function resolveFeatures(): FeatureDefinition[] {
-  const matched = new Set<string>();
+  const matched = new Set<string>(forcedFeatureIds);
   for (const ids of fileIndex.values()) for (const id of ids) matched.add(id);
 
   let expanded = true;
@@ -731,10 +758,11 @@ function resolveFeatures(): FeatureDefinition[] {
 }
 
 function scanProject(projectPath: string): void {
-  if (scanned) return;
+  if (scanned && scannedRoot === projectPath) return;
   fileIndex.clear();
   for (const [file, f] of scanSourceFacts(projectPath)) indexFacts(file, f);
   scanned = true;
+  scannedRoot = projectPath;
 }
 
 function getRustPlugins(features: FeatureDefinition[]): RustPluginSpec[] {
@@ -797,7 +825,7 @@ function runTauriCli(args: string[], cwd: string): Promise<boolean> {
     child.on('exit', (code) => {
       clearTimeout(timer);
       if (code === 0) return resolve(true);
-      if (stderr.includes('already') || stderr.includes('not found') || stderr.includes('does not exist')) return resolve(true);
+      if (stderr.includes('already')) return resolve(true);
       log.warn(`tauri ${args.join(' ')} exited with ${code}. ${stderr.trim()}`);
       resolve(false);
     });
@@ -834,79 +862,17 @@ function addCargoDependencyTargeted(tauriDir: string, plugin: RustPluginSpec): P
   });
 }
 
-const pluginCall = (p: RustPluginSpec) => `.plugin(${p.initExpr ?? `${p.rustIdent}::init()`})`;
-
-function findMatchingBrace(content: string, openIndex: number): number {
-  let depth = 0;
-  for (let i = openIndex; i < content.length; i++) {
-    if (content[i] === '{') depth++;
-    else if (content[i] === '}') { depth--; if (depth === 0) return i; }
-  }
-  return -1;
-}
-
-const PLATFORM_BLOCKS = {
-  desktop: { start: '/* @bini-native:desktop-plugins */', end: '/* @bini-native:end-desktop-plugins */', cfg: '#[cfg(desktop)]' },
-  mobile: { start: '/* @bini-native:mobile-plugins */', end: '/* @bini-native:end-mobile-plugins */', cfg: '#[cfg(mobile)]' },
-} as const;
-
-async function patchLibRsTargeted(tauriDir: string, plugins: RustPluginSpec[], platform: 'desktop' | 'mobile'): Promise<void> {
-  if (plugins.length === 0) return;
-  const candidates = [path.join(tauriDir, 'src', 'lib.rs'), path.join(tauriDir, 'src', 'main.rs')];
-  const targetPath = candidates.find((p) => existsSync(p));
-  if (!targetPath) return;
-
-  assertPathInside(tauriDir, targetPath);
-
-  const { start, end, cfg } = PLATFORM_BLOCKS[platform];
-  let content = await readFile(targetPath, 'utf-8');
-
-  const setupRe = /\.setup\(\s*(?:move\s*)?\|\s*(\w+)\s*(?::[^|]*)?\|\s*\{/;
-  let setupMatch = content.match(setupRe);
-  if (!setupMatch) {
-    const runMatch = content.match(/\.run\(tauri::generate_context!\(\)\)/);
-    if (!runMatch || runMatch.index === undefined) return;
-    const lineStart = content.lastIndexOf('\n', runMatch.index) + 1;
-    const lead = content.slice(lineStart, runMatch.index);
-    const indent = lead.trim() === '' ? lead : '    ';
-    content = content.slice(0, runMatch.index) + `.setup(|app| {\n${indent}  Ok(())\n${indent}})\n${indent}` + content.slice(runMatch.index);
-    setupMatch = content.match(setupRe)!;
-  }
-
-  const appVar = setupMatch[1];
-  const openBraceIndex = setupMatch.index! + setupMatch[0].length - 1;
-  const closeBraceIndex = findMatchingBrace(content, openBraceIndex);
-  if (closeBraceIndex === -1) return;
-
-  let body = content.slice(openBraceIndex + 1, closeBraceIndex);
-  const startIdx = body.indexOf(start);
-  if (startIdx !== -1) {
-    const endIdx = body.indexOf(end);
-    if (endIdx !== -1) {
-      const lineStart = body.lastIndexOf('\n', startIdx);
-      let cut = endIdx + end.length;
-      const tail = body.slice(cut).match(/^\r?\n[ \t]*/);
-      if (tail) cut += tail[0].length;
-      body = body.slice(0, lineStart === -1 ? startIdx : lineStart) + body.slice(cut);
-    }
-  }
-
-  const registrations = plugins.map((p) => `        ${appVar}.handle()${pluginCall(p)}?;`).join('\n');
-  const block = `\n      ${start}\n      ${cfg}\n      {\n${registrations}\n      }\n      ${end}\n`;
-  const okIndex = body.lastIndexOf('Ok(())');
-  body = okIndex === -1 ? body + block : body.slice(0, okIndex) + block + '      ' + body.slice(okIndex);
-  content = content.slice(0, openBraceIndex + 1) + body + content.slice(closeBraceIndex);
-  await writeFile(targetPath, content);
-}
-
 async function wireRustPlugins(tauriDir: string, features: FeatureDefinition[]): Promise<void> {
   const allPlugins = getRustPlugins(features);
-  for (const plugin of byPlatform(allPlugins, 'all')) await addTauriPlugin(tauriDir, plugin);
+  // Prefer `tauri add` (registers crate + JS). Targeted cargo add for platform-gated plugins.
+  // Do not patch lib.rs — Tauri 2 plugin registration is owned by the project / `tauri add`.
+  for (const plugin of byPlatform(allPlugins, 'all')) {
+    await addTauriPlugin(tauriDir, plugin);
+    if (plugin.cargoFeatures?.length) await addCargoDependencyTargeted(tauriDir, plugin);
+  }
   for (const plugin of [...byPlatform(allPlugins, 'desktop'), ...byPlatform(allPlugins, 'mobile')]) {
     await addCargoDependencyTargeted(tauriDir, plugin);
   }
-  await patchLibRsTargeted(tauriDir, byPlatform(allPlugins, 'desktop'), 'desktop');
-  await patchLibRsTargeted(tauriDir, byPlatform(allPlugins, 'mobile'), 'mobile');
 }
 
 // ─── Capability scaffolding (user-owned after first write) ─────────────────
@@ -942,7 +908,7 @@ async function scaffoldCapabilityFile(
     permissions,
   };
 
-  assertPathInside(path.dirname(filePath), filePath);
+  assertPathInside(path.dirname(path.dirname(filePath)), filePath);
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, JSON.stringify(caps, null, 2) + '\n');
 }
@@ -957,7 +923,11 @@ async function patchCapabilities(tauriDir: string, features: FeatureDefinition[]
   try {
     const defaultPath = path.join(capsDir, 'default.json');
     const existedBefore = existsSync(defaultPath);
-    await scaffoldCapabilityFile(defaultPath, all);
+    await scaffoldCapabilityFile(defaultPath, all, {
+      identifier: 'default',
+      platforms: ['macOS', 'windows', 'linux', 'android', 'iOS'],
+      schema: 'desktop-schema.json',
+    });
 
     let windows = ['main'];
     try {
@@ -1004,95 +974,110 @@ async function wireFeatures(projectPath: string, features: FeatureDefinition[]):
   const npmPackages = [...new Set(features.flatMap((f) => (f.npmPackage ? [f.npmPackage] : [])))];
   const allPlugins = getRustPlugins(features);
 
-  await Promise.all([
-    npmPackages.length > 0 ? installPackages(projectPath, npmPackages) : null,
-    allPlugins.length > 0 ? wireRustPlugins(tauriDir, features) : null,
-    patchCapabilities(tauriDir, features),
-  ]);
+  // One package manager at a time: `tauri add` installs the JS package too, so run it first.
+  // installPackages then only adds what is still missing.
+  await patchCapabilities(tauriDir, features);
+  if (allPlugins.length > 0) await wireRustPlugins(tauriDir, features);
+  if (npmPackages.length > 0) await installPackages(projectPath, npmPackages);
 }
 
-// ─── Polyfill injection ────────────────────────────────────────────────────
+// ─── Virtual module: virtual:bini-native ───────────────────────────────────
+// Polyfills live here. The plugin adds the import to src/main.* automatically (transform hook).
+// A manual `import 'virtual:bini-native'` still works and is not duplicated. On web (no TAURI_ENV_PLATFORM) the module is empty.
 
-const INJECTION_MARKER = '/* @bini-native:polyfills:v2 */';
-const END_MARKER = '// --- End Bini Native: Runtime Polyfills -------------------------------';
-const POLYFILL_START_RE = /@bini-native:polyfills(?::v\d+)?\s*\*\//;
-const POLYFILL_END_PREFIX = 'End Bini Native: Runtime Polyfills';
+const VIRTUAL_ID = 'virtual:bini-native'
+const RESOLVED_VIRTUAL_ID = '\0' + VIRTUAL_ID
 
-function stripExistingPolyfillBlock(content: string): string {
-  let out = content;
-  for (;;) {
-    const s = POLYFILL_START_RE.exec(out);
-    if (!s) break;
-    const lineStart = out.lastIndexOf('\n', s.index);
-    const start = lineStart === -1 ? s.index : lineStart;
-    const e = out.indexOf(POLYFILL_END_PREFIX, start);
-    if (e === -1) break;
-    const lineEnd = out.indexOf('\n', e);
-    const end = lineEnd === -1 ? out.length : lineEnd + 1;
-    out = out.slice(0, start) + out.slice(end);
+// The import of virtual:bini-native is added to the app entry while Vite transforms it (nothing is
+// written to disk), so projects do not need `import 'virtual:bini-native'` in main.tsx.
+const ENTRY_NAMES = ['main.tsx', 'main.jsx', 'main.ts', 'main.js']
+
+function findEntries(root: string): Set<string> {
+  return new Set(ENTRY_NAMES.map((name) => normalizePath(path.join(root, 'src', name))))
+}
+
+function buildPolyfillModule(features: FeatureDefinition[], useTypeScript: boolean): string {
+  const active = features.filter((f) => f.polyfillBody)
+  if (active.length === 0 && !apiRewriteUrl && !apiLocal) {
+    return '// virtual:bini-native — no native polyfills needed\nexport {}\n'
   }
-  return out;
-}
+  const t: Ts = (snippet) => (useTypeScript ? snippet : '')
+  const withImports = active.filter((f) => f.polyfillImports && f.npmPackage)
 
-function detectUseTypeScript(projectPath: string): boolean {
-  return existsSync(path.join(projectPath, 'tsconfig.json'));
-}
+  const modVar = (f: FeatureDefinition): string =>
+    'biniMod_' + f.id.replace(/[^a-zA-Z0-9_]/g, '_')
 
-const ENTRY_CANDIDATES = ['main.tsx', 'main.jsx', 'main.ts', 'main.js', 'index.tsx', 'index.jsx', 'index.ts', 'index.js'];
+  const importList = withImports
+    .map((f) => `  import(${JSON.stringify(f.npmPackage!)}),`)
+    .join('\n')
 
-async function injectPolyfills(projectPath: string, features: FeatureDefinition[]): Promise<void> {
-  const mainFile = ENTRY_CANDIDATES.map((f) => path.join(projectPath, 'src', f)).find((p) => existsSync(p));
-  if (!mainFile) return;
-  assertPathInside(projectPath, mainFile);
+  const tupleVars = withImports.map((f) => modVar(f))
+  const tupleDestructure = tupleVars.length > 0
+    ? `  const [${tupleVars.join(', ')}] = modules;\n`
+    : ''
 
-  const active = features.filter((f) => f.polyfillBody);
-  const useTypeScript = detectUseTypeScript(projectPath);
-  const t: Ts = (snippet) => (useTypeScript ? snippet : '');
+  const destructureLines = withImports
+    .map((f) => {
+      const pairs = f.polyfillImports!
+        .map(({ name, as }) => `${name}: ${as}`)
+        .join(', ')
+      return `  const { ${pairs} } = ${modVar(f)};`
+    })
+    .join('\n')
 
-  try {
-    const original = await readFile(mainFile, 'utf-8');
-    let content = original;
-    if (POLYFILL_START_RE.test(content)) content = stripExistingPolyfillBlock(content);
+  const bodyBlocks = active.map((f) => f.polyfillBody!(t)).join('\n')
 
-    if (active.length > 0) {
-      const withImports = active.filter((f) => f.polyfillImports && f.npmPackage);
+  // Relative /api requests go to the deployed API in a production build. This is installed right away
+  // (not after the plugin imports resolve), so a request made during the first render is not missed.
+  const apiPrelude = apiRewriteUrl
+    ? `
+  const biniApiOrigin = ${JSON.stringify(apiRewriteUrl)};
+  const biniApiNativeFetch = window.fetch.bind(window);
+  window.fetch = ((input${t(': any')}, init${t('?: any')}) => {
+    try {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const u = new URL(raw, window.location.href);
+      if (u.origin === window.location.origin && (u.pathname === '/api' || u.pathname.startsWith('/api/'))) {
+        const target = biniApiOrigin + u.pathname + u.search;
+        const req = input instanceof Request ? new Request(target, input) : target;
+        return import('@tauri-apps/plugin-http').then((m) => m.fetch(req, init));
+      }
+    } catch {}
+    return biniApiNativeFetch(input, init);
+  })${t(' as typeof fetch')};
+`
+    : apiLocal
+      ? `
+  // Production build: /api runs the compiled bundle (dist/api/index.mjs) inside the app. Dev uses src/app/api through Vite.
+  const biniApiNativeFetch = window.fetch.bind(window);
+  const biniApiBundleUrl = window.location.origin + '/api/index.mjs';
+  let biniApiBundle${t(': Promise<any> | null')} = null;
+  window.fetch = ((input${t(': any')}, init${t('?: any')}) => {
+    try {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const u = new URL(raw, window.location.href);
+      if (u.origin === window.location.origin && (u.pathname === '/api' || u.pathname.startsWith('/api/'))) {
+        biniApiBundle ??= import(/* @vite-ignore */ biniApiBundleUrl);
+        return biniApiBundle.then((m${t(': any')}) => {
+          const req = input instanceof Request ? input : new Request(u.href, init);
+          return m.fetch(req, (import.meta${t(' as any')}).env, { waitUntil(p${t(': Promise<unknown>')}) { p.catch(() => {}); } });
+        });
+      }
+    } catch {}
+    return biniApiNativeFetch(input, init);
+  })${t(' as typeof fetch')};
+`
+      : ''
+  const windowMembers = active.flatMap((f) => f.windowTypes ?? [])
 
-      const modVar = (f: FeatureDefinition): string =>
-        'biniMod_' + f.id.replace(/[^a-zA-Z0-9_]/g, '_');
+  const windowAugmentation =
+    useTypeScript && windowMembers.length > 0
+      ? `/* eslint-disable */\ndeclare global {\n  interface Window {\n${windowMembers.map((m) => `    ${m}`).join('\n')}\n  }\n}\n/* eslint-enable */\n`
+      : ''
 
-      const importList = withImports
-        .map((f) => `    import(${JSON.stringify(f.npmPackage!)}),`)
-        .join('\n');
-
-      const tupleVars = withImports.map((f) => modVar(f));
-      const tupleDestructure = tupleVars.length > 0
-        ? `    const [${tupleVars.join(', ')}] = modules;\n`
-        : '';
-
-      const destructureLines = withImports
-        .map((f) => {
-          const pairs = f.polyfillImports!
-            .map(({ name, as }) => `${name}: ${as}`)
-            .join(', ');
-          return `    const { ${pairs} } = ${modVar(f)};`;
-        })
-        .join('\n');
-
-      const bodyBlocks = active.map((f) => f.polyfillBody!(t)).join('\n');
-      const windowMembers = active.flatMap((f) => f.windowTypes ?? []);
-
-      const windowAugmentation =
-        useTypeScript && windowMembers.length > 0
-          ? `// @bini-native:window-types\n/* eslint-disable */\ndeclare global {\n  interface Window {\n${windowMembers.map((m) => `    ${m}`).join('\n')}\n  }\n}\n/* eslint-enable */\n// @bini-native:end-window-types\n`
-          : '';
-
-      const block = `
-${INJECTION_MARKER}
-// --- Bini Native: Runtime Polyfills ----------------------------------
-// Generated by bini-native - do not hand-edit, this block is regenerated
-// automatically on every tauri dev/build.
+  return `// virtual:bini-native — generated by bini-native (do not edit)
 ${windowAugmentation}
-if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {${apiPrelude}
   Promise.all([
 ${importList}
   ]).then((modules) => {
@@ -1101,24 +1086,12 @@ ${tupleDestructure}${destructureLines}
 ${bodyBlocks}
   }).catch((err${t(': any')}) => console.warn('[bini-native] polyfill init failed:', err));
 }
-${END_MARKER}
-`;
+export {}
+`
+}
 
-      const imports = [...content.matchAll(/^import\s+.*?;$/gm)];
-      if (imports.length > 0) {
-        const last = imports[imports.length - 1];
-        const at = last.index! + last[0].length;
-        content = content.slice(0, at) + block + content.slice(at);
-      } else content = block + content;
-    }
-
-    if (content !== original) {
-      await writeFile(mainFile, content);
-      log.success(`Updated ${path.basename(mainFile)}${active.length > 0 ? '' : ' (polyfills removed)'}`);
-    }
-  } catch (err) {
-    log.warn(`Could not inject polyfills: ${(err as Error).message}`);
-  }
+function detectUseTypeScript(projectPath: string): boolean {
+  return existsSync(path.join(projectPath, 'tsconfig.json'))
 }
 
 // ─── Orchestrator ──────────────────────────────────────────────────────────
@@ -1130,31 +1103,28 @@ async function runFullWiring(projectPath: string, isFirstRun: boolean): Promise<
   scanProject(projectPath);
   const detected = resolveFeatures();
   lastDetectedIds = new Set(detected.map((f) => f.id));
-  const polyfilled = detected.filter((f) => f.polyfillBody);
 
   if (!existsSync(tauriDir)) {
-    await injectPolyfills(projectPath, polyfilled);
+    if (isFirstRun) log.info('No src-tauri/ — polyfills available via virtual:bini-native only.');
     return;
   }
 
-  if (isFirstRun) {
-    if (detected.length > 0) log.info(`Detected: ${detected.map((f) => f.label).join(', ')}`);
-    else log.info('No native feature usage detected in source - nothing to wire.');
-  }
+  if (isFirstRun && detected.length > 0) log.info(`Detected: ${detected.map((f) => f.label).join(', ')}`);
 
   const hasRustPlugins = detected.some((f) => f.rustPlugin);
   const cliReady = hasRustPlugins ? ensureTauriCli(projectPath) : true;
 
-  await Promise.all([
-    cliReady && hasRustPlugins ? wireFeatures(projectPath, detected) : null,
-    injectPolyfills(projectPath, polyfilled),
-  ]);
+  if (cliReady && hasRustPlugins) await wireFeatures(projectPath, detected);
 
   if (!cliReady && hasRustPlugins) {
-    log.warn('Rust plugin wiring skipped because Tauri CLI is unavailable. Polyfills were still injected.');
+    log.warn('Rust plugin wiring skipped because Tauri CLI is unavailable. virtual:bini-native polyfills still apply at runtime.');
   }
 
-  if (isFirstRun) log.success('Native wiring complete.');
+}
+
+/** CLI entry: `bini-native sync` — run from beforeDevCommand / beforeBuildCommand. */
+export async function sync(projectPath: string = process.cwd()): Promise<void> {
+  await runFullWiring(projectPath, true);
 }
 
 // ─── HMR guard ─────────────────────────────────────────────────────────────
@@ -1162,7 +1132,10 @@ async function runFullWiring(projectPath: string, isFirstRun: boolean): Promise<
 let pendingFeatureCheck: ReturnType<typeof setTimeout> | null = null;
 const pendingFiles = new Set<string>();
 
-function checkForNewFeaturesOnChange(file: string): void {
+function checkForNewFeaturesOnChange(
+  file: string,
+  onNew: (features: FeatureDefinition[]) => void | Promise<void>,
+): void {
   pendingFiles.add(file);
   if (pendingFeatureCheck) clearTimeout(pendingFeatureCheck);
   pendingFeatureCheck = setTimeout(() => {
@@ -1180,7 +1153,9 @@ function checkForNewFeaturesOnChange(file: string): void {
       const newOnes = detected.filter((f) => !lastDetectedIds.has(f.id));
       lastDetectedIds = new Set(detected.map((f) => f.id));
       if (newOnes.length > 0) {
-        log.warn(`New native feature usage detected (${newOnes.map((f) => f.label).join(', ')}). Restart 'tauri dev' to wire it in.`);
+        Promise.resolve(onNew(newOnes)).catch((err) =>
+          log.warn(`Could not wire new features: ${err instanceof Error ? err.message : String(err)}`),
+        );
       }
     } catch (err) {
       log.warn(`Feature detection failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1188,43 +1163,171 @@ function checkForNewFeaturesOnChange(file: string): void {
   }, 400);
 }
 
-// ─── Pre-install (runs before Vite boots, same process) ────────────────────
+// ─── Pre-install (dev server start, before dependency optimisation) ────────
 
-const isDevCommand = !process.argv.includes('build');
-const preInstallProjectPath = process.cwd();
-const preInstallTauriDir = path.join(preInstallProjectPath, 'src-tauri');
-
-if (isDevCommand && existsSync(preInstallTauriDir)) {
+/**
+ * Installs the @tauri-apps JS packages the source already uses, so Vite can resolve them on first load.
+ * Called from the plugin's `config` hook, never at import time: importing this module (for example when
+ * bini-deploy or another tool loads vite.config just to read it) must not scan the project or run installs.
+ */
+function preInstallPackages(projectPath: string): void {
+  if (!existsSync(path.join(projectPath, 'src-tauri'))) return;
   try {
-    scanProject(preInstallProjectPath);
+    scanProject(projectPath);
     const detected = resolveFeatures();
     const npmPackages = [...new Set(detected.flatMap((f) => (f.npmPackage ? [f.npmPackage] : [])))];
-    if (npmPackages.length > 0) installPackagesSync(preInstallProjectPath, npmPackages);
+    if (npmPackages.length > 0) installPackagesSync(projectPath, npmPackages);
   } catch {
     scanned = false;
+    scannedRoot = null;
   }
 }
 
 // ─── Vite plugin ───────────────────────────────────────────────────────────
 
-export function biniNative(): Plugin {
+export interface BiniNativeOptions {
+  /**
+   * Origin of the deployed API, for example `https://my-app.vercel.app`. In a Tauri production build,
+   * relative `/api/...` requests are sent there, so API calls keep working like on the web.
+   * Defaults to `BINI_API_URL` or `VITE_API_URL` (also read from .env files). Not used in dev.
+   * Without it, a production build runs the compiled API bundle (dist/api/index.mjs) inside the app.
+   */
+  apiUrl?: string;
+}
+
+function normalizeApiUrl(value: string | undefined): string | null {
+  const raw = value?.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('not http(s)');
+    return u.origin;
+  } catch {
+    log.warn(`Ignoring apiUrl "${raw}": it must be an absolute http(s) URL such as https://my-app.vercel.app`);
+    return null;
+  }
+}
+
+export function biniNative(options: BiniNativeOptions = {}): Plugin {
+  let projectRoot = process.cwd();
+  let isBuild = false;
   let wired = false;
+  let preInstalled = false;
+  let polyfillSource = 'export {}\n';
+  let polyfillIsTs = false;
+  let entries = new Set<string>();
+  let devServer: ViteDevServer | null = null;
+
+  // Tauri sets TAURI_ENV_PLATFORM for beforeDevCommand / beforeBuildCommand. A plain web build of a
+  // project that also has src-tauri/ must not try to install Rust tooling or touch the Tauri project.
+  const isTauri = (): boolean => Boolean(process.env.TAURI_ENV_PLATFORM);
+
+  const refreshPolyfill = (): void => {
+    if (!isTauri()) {
+      polyfillSource = '// virtual:bini-native — web build (empty)\nexport {}\n';
+      polyfillIsTs = false;
+      return;
+    }
+    scanProject(projectRoot);
+    const detected = resolveFeatures();
+    polyfillIsTs = detectUseTypeScript(projectRoot);
+    polyfillSource = buildPolyfillModule(detected, polyfillIsTs);
+  };
+
+  // A feature that appears while the dev server runs: wire it, rebuild the virtual module, reload the app.
+  const onNewFeatures = async (newOnes: FeatureDefinition[]): Promise<void> => {
+    if (!isTauri()) return;
+    log.info(`New native feature usage: ${newOnes.map((f) => f.label).join(', ')}`);
+
+    const needsRust = newOnes.some((f) => f.rustPlugin);
+    if (!needsRust || ensureTauriCli(projectRoot)) await wireFeatures(projectRoot, newOnes);
+
+    refreshPolyfill();
+    const client = devServer?.environments.client;
+    const mod = client?.moduleGraph.getModuleById(RESOLVED_VIRTUAL_ID);
+    if (client && mod) client.moduleGraph.invalidateModule(mod);
+    client?.hot.send({ type: 'full-reload' });
+  };
+
   return {
     name: 'bini-native',
     enforce: 'pre',
-    apply: 'serve',
-    async buildStart() {
-      if (wired) return;
-      wired = true;
-      await runFullWiring(process.cwd(), true);
+
+    configureServer(server) {
+      devServer = server;
     },
-    handleHotUpdate({ file }) {
-      if (isClientSourceFile(process.cwd(), file)) {
-        checkForNewFeaturesOnChange(file);
+
+    config(userConfig, env) {
+      projectRoot = path.resolve(userConfig.root ?? process.cwd());
+      entries = findEntries(projectRoot);
+      isBuild = env.command === 'build';
+
+      apiRewriteUrl = null;
+      apiLocal = false;
+      forcedFeatureIds.clear();
+      if (isTauri() && isBuild) {
+        const fileEnv = loadEnv(env.mode, projectRoot, ['BINI_', 'VITE_']);
+        apiRewriteUrl = normalizeApiUrl(options.apiUrl ?? fileEnv.BINI_API_URL ?? fileEnv.VITE_API_URL);
+        if (apiRewriteUrl) forcedFeatureIds.add('http');
+        else apiLocal = existsSync(path.join(projectRoot, 'src', 'app', 'api'));
+      }
+      if (env.command === 'serve' && isTauri() && !preInstalled) {
+        preInstalled = true;
+        preInstallPackages(projectRoot);
       }
     },
+
+    async buildStart() {
+      if (isTauri() && isBuild && apiLocal) {
+        log.info('API routes run from the compiled bundle inside the app (web-standard APIs only; no secrets).');
+        log.info('Set BINI_API_URL to use a deployed API instead.');
+      }
+      if (!wired && isTauri()) {
+        wired = true;
+        await runFullWiring(projectRoot, true);
+      }
+      refreshPolyfill();
+    },
+
+    configResolved(config) {
+      logLevel = config.logLevel ?? 'info';
+    },
+
+    resolveId(id) {
+      if (id === VIRTUAL_ID) return RESOLVED_VIRTUAL_ID;
+    },
+
+    async load(id) {
+      if (id !== RESOLVED_VIRTUAL_ID) return;
+      refreshPolyfill();
+      // The generated module contains TypeScript when the project uses it, and a virtual id has no
+      // .ts extension for Vite to key a transform on, so it is compiled here.
+      if (polyfillIsTs) return transformWithOxc(polyfillSource, 'bini-native.ts', { lang: 'ts' });
+      return polyfillSource;
+    },
+
+    transform(code, id) {
+      if (!isTauri()) return;
+      const environment = this.environment?.name;
+      if (environment && environment !== 'client') return;
+
+      const file = normalizePath(id.split('?')[0]);
+      if (!entries.has(file) || code.includes(VIRTUAL_ID)) return;
+
+      // Same line, no newline: line numbers in stack traces and source maps stay correct.
+      return { code: `import ${JSON.stringify(VIRTUAL_ID)};${code}`, map: null };
+    },
+
+    hotUpdate({ file }) {
+      if (this.environment?.name !== 'client') return;
+      if (isClientSourceFile(projectRoot, file)) checkForNewFeaturesOnChange(file, onNewFeatures);
+    },
+
     buildEnd() {
-      if (pendingFeatureCheck) { clearTimeout(pendingFeatureCheck); pendingFeatureCheck = null; }
+      if (pendingFeatureCheck) {
+        clearTimeout(pendingFeatureCheck);
+        pendingFeatureCheck = null;
+      }
       pendingFiles.clear();
     },
   };
